@@ -1,4 +1,4 @@
-# FarmerAI Backend - Agentic AI Agricultural & Financial Assistant
+﻿# FarmerAI Backend - Agentic AI Agricultural & Financial Assistant
 
 ![Version](https://img.shields.io/badge/version-1.0.0-blue)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
@@ -7,7 +7,20 @@
 ![Google Gemini](https://img.shields.io/badge/Google%20Gemini-Flash%20LLM-purple)
 ![Redis](https://img.shields.io/badge/Redis-Upstash%20%2F%20Local-red)
 
+🌐 **Live Web Application:** [https://farmer-ai-frontend.vercel.app/](https://farmer-ai-frontend.vercel.app/)  
+🎨 **Frontend Repository:** [https://github.com/saikiran9346/FarmerAI_frontend](https://github.com/saikiran9346/FarmerAI_frontend)
+
 A scalable, state-of-the-art **Multi-Agent Agricultural and Financial AI Platform** built with **LangGraph, FastAPI, Google Gemini, and Redis**. The platform dynamically routes farmer inquiries across specialized domain agents, persists cross-session contextual memory, extracts structured farm profiles (crops, acreage, district, financial loans), and generates real-time personalized agronomic advisories.
+
+---
+
+## 🔗 Project Ecosystem
+
+| Component | Repository / URL | Description |
+| :--- | :--- | :--- |
+| **⚙️ Backend System** | *This Repository* | LangGraph Multi-Agent Orchestrator, Redis Memory, FastAPI REST API |
+| **🎨 Frontend App** | [**FarmerAI_frontend**](https://github.com/saikiran9346/FarmerAI_frontend) | React + Vite UI with Live Farm Intelligence & Voice STT/TTS |
+| **🌐 Live Web App** | [**farmer-ai-frontend.vercel.app**](https://farmer-ai-frontend.vercel.app/) | Production deployment hosted on Vercel |
 
 ---
 
@@ -17,7 +30,7 @@ A scalable, state-of-the-art **Multi-Agent Agricultural and Financial AI Platfor
   - **Conversational Agent**: Core orchestrator routing queries based on dynamic intent classification.
   - **Agricultural Expert Agent (`AgrifactAgent`)**: Weather forecasts, soil analysis, crop pest/disease diagnosis, and government schemes.
   - **Financial Agent (`FinancialAgent`)**: KCC loan calculations, monthly EMI analysis, insurance evaluation, and budgeting via Python Code Interpreter.
-- **🌐 Multilingual Support**: Automatic detection and native responses in **Telugu, Hindi, and English**.
+- **🌐 Multilingual Support**: Automatic detection and native responses in **Telugu, Hindi, Tamil, Kannada, Malayalam, Marathi, Bengali, Gujarati, Punjabi, Odia, and English**.
 - **💬 Stateful & Scalable Memory**: Redis-backed session management maintaining conversation history and auto-extracting user artefacts.
 - **🏷️ Structured Artefact Extraction**: Dedicated `SummaryService` & `ArtefactSummaryAgent` that parse unstructured conversations into structured farm profiles.
 - **⚡ Event-Driven Notification Agent**: Generates real-time, proactive advisories by correlating farmer artefacts with live weather and market data.
