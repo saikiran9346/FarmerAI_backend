@@ -13,15 +13,24 @@ from utils.sandbox import execute_python_safely
 
 
 async def _open_meteo_geocode(location_name: str) -> Optional[Dict[str, Any]]:
-    """Resolve a city/district name to coordinates via Open-Meteo Geocoding API."""
+    """Resolve a city/village/district string to coordinates via Open-Meteo Geocoding API."""
+    raw = (location_name or "").strip()
+    if not raw:
+        return None
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    candidates = list(dict.fromkeys([raw, *parts]))
+
     async with httpx.AsyncClient(timeout=6.0) as client:
-        resp = await client.get(
-            "https://geocoding-api.open-meteo.com/v1/search",
-            params={"name": location_name, "count": 1, "language": "en", "format": "json"},
-        )
-        resp.raise_for_status()
-        results = resp.json().get("results") or []
-        return results[0] if results else None
+        for candidate in candidates:
+            resp = await client.get(
+                "https://geocoding-api.open-meteo.com/v1/search",
+                params={"name": candidate, "count": 1, "language": "en", "format": "json"},
+            )
+            resp.raise_for_status()
+            results = resp.json().get("results") or []
+            if results:
+                return results[0]
+    return None
 
 
 async def _open_meteo_weather(tool_arguments: Dict[str, Any]) -> str:
