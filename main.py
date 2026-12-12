@@ -32,9 +32,10 @@ from services.background_tasks import (
     update_conversation_summary_task,
 )
 from services.database import DurableMemoryStore
+from services.email_service import EmailAlertService
 from services.memory_coordinator import HybridMemoryManager
 from services.redis_conversation_manager import AsyncRedisConversationManager
-from utils.auth import resolve_authorized_user_id, verify_firebase_token
+from utils.auth import resolve_authorized_user_id, verify_firebase_claims, verify_firebase_token
 from utils.tool_utils import tool_executor
 
 logging.basicConfig(level=logging.INFO)
@@ -47,6 +48,7 @@ notification_service: Optional[NotificationService] = None
 redis_manager: Optional[Any] = None
 db_store: Optional[DurableMemoryStore] = None
 alert_worker: Optional[WeatherAlertWorker] = None
+email_service: Optional[EmailAlertService] = None
 
 
 async def _maybe_await(value: Any) -> Any:
@@ -86,10 +88,22 @@ async def _save_turn(
     return bool(await _maybe_await(redis_manager.save_new_messages(user_id, conversation_id, new_messages)))
 
 
+async def _sync_verified_email(user_id: str, email: Optional[str]) -> None:
+    """Persist verified Firebase user email on first login/chat if not already stored."""
+    if not email or db_store is None:
+        return
+    try:
+        prof = await db_store.get_farmer_profile(user_id)
+        if not prof or not prof.get("email"):
+            await db_store.set_email_alert_preferences(user_id, email=email)
+    except Exception as exc:
+        logger.debug("Email sync skipped for %s: %s", user_id, exc)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Initialize agents, durable DB, optional L1 Redis, and background weather alert worker."""
-    global conversational_agent, summary_service, notification_service, redis_manager, db_store, alert_worker
+    """Initialize agents, durable DB, optional L1 Redis, email service, and alert worker."""
+    global conversational_agent, summary_service, notification_service, redis_manager, db_store, alert_worker, email_service
 
     l1_redis: Optional[AsyncRedisConversationManager] = None
     try:
@@ -134,8 +148,19 @@ async def lifespan(_app: FastAPI):
 
         redis_manager = HybridMemoryManager(redis_manager=l1_redis, db_store=db_store)
 
+        email_service = EmailAlertService()
+        logger.info(
+            "EmailAlertService initialized (configured=%s, provider=%s)",
+            email_service.is_configured,
+            email_service.active_provider,
+        )
+
         # Autonomous background weather alert worker
-        alert_worker = WeatherAlertWorker(db_store=db_store, notification_service=notification_service)
+        alert_worker = WeatherAlertWorker(
+            db_store=db_store,
+            notification_service=notification_service,
+            email_service=email_service,
+        )
         if os.getenv("ENABLE_ALERT_WORKER", "true").lower() == "true":
             alert_worker.start()
 
@@ -238,6 +263,11 @@ class NotificationResponse(BaseModel):
     error: Optional[str] = Field(None)
 
 
+class EmailAlertPreferenceRequest(BaseModel):
+    email: Optional[str] = Field(None, description="Email address for proactive weather alerts")
+    enabled: Optional[bool] = Field(None, description="Enable or disable email weather alerts")
+
+
 class HealthResponse(BaseModel):
     status: str
     message: str
@@ -273,7 +303,7 @@ async def health_check():
 @app.post("/chat", response_model=AgentResponse)
 async def chat_with_agent(
     request: AgentRequest,
-    verified_uid: Optional[str] = Depends(verify_firebase_token),
+    auth_claims: Optional[Dict[str, Optional[str]]] = Depends(verify_firebase_claims),
 ):
     """Non-blocking async chat endpoint with persistent profile injection and two-tier memory."""
     global conversational_agent, redis_manager, summary_service
@@ -287,7 +317,10 @@ async def chat_with_agent(
     if request.image_data and len(request.image_data) > 8_000_000:
         raise HTTPException(status_code=400, detail="Uploaded image exceeds maximum allowed size (~6 MB).")
 
+    verified_uid = auth_claims["uid"] if auth_claims else None
+    verified_email = auth_claims.get("email") if auth_claims else None
     user_id = resolve_authorized_user_id(verified_uid, request.user_id)
+    await _sync_verified_email(user_id, verified_email)
     try:
         conversation_id = request.conversation_id or request.session_id or "default"
         conversation_history, previous_summary = await _maybe_await(
@@ -315,7 +348,13 @@ async def chat_with_agent(
         combined_msgs = list(conversation_history) + list(new_messages)
         if summary_service is not None:
             asyncio.create_task(
-                extract_and_persist_profile_task(redis_manager, summary_service, user_id, combined_msgs)
+                extract_and_persist_profile_task(
+                    redis_manager,
+                    summary_service,
+                    user_id,
+                    combined_msgs,
+                    email=verified_email,
+                )
             )
             if len(combined_msgs) >= 10:
                 asyncio.create_task(
@@ -347,7 +386,7 @@ def _format_sse(event: str, payload: Dict[str, Any]) -> str:
 @app.post("/chat/stream")
 async def stream_chat_with_agent(
     request: AgentRequest,
-    verified_uid: Optional[str] = Depends(verify_firebase_token),
+    auth_claims: Optional[Dict[str, Optional[str]]] = Depends(verify_firebase_claims),
 ):
     """Server-Sent Events (SSE) endpoint streaming agent status and response tokens."""
     global conversational_agent, redis_manager, summary_service
@@ -361,7 +400,10 @@ async def stream_chat_with_agent(
     if request.image_data and len(request.image_data) > 8_000_000:
         raise HTTPException(status_code=400, detail="Uploaded image exceeds maximum allowed size (~6 MB).")
 
+    verified_uid = auth_claims["uid"] if auth_claims else None
+    verified_email = auth_claims.get("email") if auth_claims else None
     user_id = resolve_authorized_user_id(verified_uid, request.user_id)
+    await _sync_verified_email(user_id, verified_email)
     conversation_id = request.conversation_id or request.session_id or "default"
 
     async def event_generator():
@@ -408,7 +450,13 @@ async def stream_chat_with_agent(
                     combined_msgs = list(conversation_history) + list(new_messages)
                     if summary_service is not None:
                         asyncio.create_task(
-                            extract_and_persist_profile_task(redis_manager, summary_service, user_id, combined_msgs)
+                            extract_and_persist_profile_task(
+                                redis_manager,
+                                summary_service,
+                                user_id,
+                                combined_msgs,
+                                email=verified_email,
+                            )
                         )
                         if len(combined_msgs) >= 10:
                             asyncio.create_task(
@@ -535,12 +583,47 @@ async def get_artefacts(
 @app.get("/profile/{user_id}")
 async def get_farmer_profile(
     user_id: str,
-    verified_uid: Optional[str] = Depends(verify_firebase_token),
+    auth_claims: Optional[Dict[str, Optional[str]]] = Depends(verify_firebase_claims),
 ):
-    """Get persistent cross-session farmer profile."""
+    """Get persistent cross-session farmer profile and email alert configuration."""
+    verified_uid = auth_claims["uid"] if auth_claims else None
+    verified_email = auth_claims.get("email") if auth_claims else None
     authorized_uid = resolve_authorized_user_id(verified_uid, user_id)
+    await _sync_verified_email(authorized_uid, verified_email)
     profile = await _load_farmer_profile(authorized_uid)
-    return {"success": True, "user_id": authorized_uid, "profile": profile}
+    return {
+        "success": True,
+        "user_id": authorized_uid,
+        "profile": profile,
+        "email_configured": email_service.is_configured if email_service else False,
+        "email_provider": email_service.active_provider if email_service else None,
+    }
+
+
+@app.post("/profile/{user_id}/email-alerts")
+async def update_email_alert_preferences(
+    user_id: str,
+    request: EmailAlertPreferenceRequest,
+    auth_claims: Optional[Dict[str, Optional[str]]] = Depends(verify_firebase_claims),
+):
+    """Update email address or toggle proactive email alerts for the farmer."""
+    if db_store is None:
+        raise HTTPException(status_code=503, detail="Database store not initialized")
+    verified_uid = auth_claims["uid"] if auth_claims else None
+    verified_email = auth_claims.get("email") if auth_claims else None
+    authorized_uid = resolve_authorized_user_id(verified_uid, user_id)
+    target_email = request.email if request.email is not None else verified_email
+    profile = await db_store.set_email_alert_preferences(
+        authorized_uid,
+        email=target_email,
+        enabled=request.enabled,
+    )
+    return {
+        "success": True,
+        "profile": profile,
+        "email_configured": email_service.is_configured if email_service else False,
+        "email_provider": email_service.active_provider if email_service else None,
+    }
 
 
 @app.get("/alerts/{user_id}")
@@ -560,14 +643,24 @@ async def get_user_alerts(
 @app.post("/alerts/{user_id}/refresh")
 async def refresh_user_alerts(
     user_id: str,
-    verified_uid: Optional[str] = Depends(verify_firebase_token),
+    auth_claims: Optional[Dict[str, Optional[str]]] = Depends(verify_firebase_claims),
 ):
-    """Run live Open-Meteo weather check for the farmer's district and generate a fresh advisory."""
+    """Run live Open-Meteo weather check, generate advisory, and deliver email alert if enabled."""
     if alert_worker is None:
         raise HTTPException(status_code=503, detail="Alert worker not initialized")
+    verified_uid = auth_claims["uid"] if auth_claims else None
+    verified_email = auth_claims.get("email") if auth_claims else None
     authorized_uid = resolve_authorized_user_id(verified_uid, user_id)
+    await _sync_verified_email(authorized_uid, verified_email)
     new_alerts = await alert_worker.run_once(target_user_id=authorized_uid, force=True)
-    return {"success": True, "user_id": authorized_uid, "alerts": new_alerts}
+    email_sent = any(a.get("email_sent") for a in new_alerts)
+    return {
+        "success": True,
+        "user_id": authorized_uid,
+        "alerts": new_alerts,
+        "email_sent": email_sent,
+        "email_configured": email_service.is_configured if email_service else False,
+    }
 
 
 @app.post("/alerts/{user_id}/{alert_id}/read")

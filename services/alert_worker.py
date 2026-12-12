@@ -8,6 +8,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from agents.notification_service import NotificationService
 from services.database import DurableMemoryStore
+from services.email_service import EmailAlertService
 from utils.tool_utils import _open_meteo_weather
 
 logger = logging.getLogger(__name__)
@@ -61,11 +62,13 @@ class WeatherAlertWorker:
         db_store: DurableMemoryStore,
         notification_service: NotificationService,
         weather_fetcher: Optional[Callable[[Dict[str, Any]], Any]] = None,
+        email_service: Optional[EmailAlertService] = None,
         poll_interval_seconds: Optional[int] = None,
     ):
         self.db_store = db_store
         self.notification_service = notification_service
         self.weather_fetcher = weather_fetcher or _open_meteo_weather
+        self.email_service = email_service
         self.poll_interval_seconds = poll_interval_seconds or int(
             os.getenv("ALERT_POLL_INTERVAL_SECONDS", "1800")
         )
@@ -155,6 +158,22 @@ class WeatherAlertWorker:
                             alert_message=msg.strip(),
                             weather_summary=weather_summary,
                         )
+                        email_status = {"sent": False, "provider": None, "reason": "disabled"}
+                        if (
+                            self.email_service is not None
+                            and farmer.get("email")
+                            and farmer.get("email_alerts_enabled", True)
+                        ):
+                            email_status = await self.email_service.send_weather_alert(
+                                to_email=farmer["email"],
+                                district=district,
+                                alert_message=msg.strip(),
+                                weather_summary=weather_summary,
+                                crops=farmer.get("crops"),
+                            )
+                        saved["email_sent"] = email_status.get("sent", False)
+                        saved["email_provider"] = email_status.get("provider")
+                        saved["email_reason"] = email_status.get("reason")
                         created_alerts.append(saved)
                 except Exception as exc:
                     logger.error("Failed generating proactive alert for user %s: %s", uid, exc)

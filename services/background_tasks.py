@@ -2,7 +2,7 @@
 
 import inspect
 import logging
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +42,7 @@ async def extract_and_persist_profile_task(
     summary_service,
     user_id: str,
     messages: List[Dict[str, str]],
+    email: Optional[str] = None,
 ):
     """Background task to extract farmer profile artefacts and persist them across sessions."""
     try:
@@ -54,7 +55,10 @@ async def extract_and_persist_profile_task(
             artefacts = summary_service.get_artefacts(messages)
 
         if artefacts:
-            await _maybe_await(memory_manager.upsert_farmer_profile(user_id, artefacts))
+            try:
+                await _maybe_await(memory_manager.upsert_farmer_profile(user_id, artefacts, email=email))
+            except TypeError:
+                await _maybe_await(memory_manager.upsert_farmer_profile(user_id, artefacts))
             logger.info("Persisted %d profile artefacts for user %s", len(artefacts), user_id)
     except Exception as exc:
         logger.error("Failed to persist farmer profile for %s: %s", user_id, exc)

@@ -2,7 +2,7 @@
 
 import logging
 import os
-from typing import Optional
+from typing import Dict, Optional
 
 from fastapi import HTTPException, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -23,14 +23,13 @@ def _get_firebase_project_id() -> str:
     return os.getenv("FIREBASE_PROJECT_ID", "farmerai-8cb32").strip()
 
 
-def verify_firebase_token(
+def verify_firebase_claims(
     credentials: Optional[HTTPAuthorizationCredentials] = Security(_bearer_scheme),
-) -> Optional[str]:
-    """Verify Firebase Bearer ID token and return authenticated UID (or None when auth disabled)."""
+) -> Optional[Dict[str, Optional[str]]]:
+    """Verify Firebase Bearer ID token and return {'uid', 'email'} (or None when auth disabled)."""
     if not _is_auth_required():
         if not credentials or not credentials.credentials:
             return None
-        # Still verify if caller supplied a token even when REQUIRE_AUTH=false
 
     if not credentials or credentials.scheme.lower() != "bearer" or not credentials.credentials:
         raise HTTPException(
@@ -63,7 +62,18 @@ def verify_firebase_token(
             detail="Token missing user identifier.",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    return str(uid)
+    return {
+        "uid": str(uid),
+        "email": decoded.get("email"),
+    }
+
+
+def verify_firebase_token(
+    credentials: Optional[HTTPAuthorizationCredentials] = Security(_bearer_scheme),
+) -> Optional[str]:
+    """Verify Firebase Bearer ID token and return authenticated UID (or None when auth disabled)."""
+    claims = verify_firebase_claims(credentials)
+    return claims["uid"] if claims else None
 
 
 def resolve_authorized_user_id(
