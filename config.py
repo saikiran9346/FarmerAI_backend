@@ -49,7 +49,7 @@ class AgentConfig(BaseModel):
     async def fetch_tools(self) -> List[Dict[str, Any]]:
         """Fetch tool descriptions from MCP server."""
         try:
-            async with websockets.connect(self.mcp_websocket_url) as ws:
+            async with websockets.connect(self.mcp_websocket_url, open_timeout=4.0) as ws:
                 # Send tools/list request
                 list_msg = {
                     "jsonrpc": "2.0",
@@ -58,7 +58,7 @@ class AgentConfig(BaseModel):
                     "params": {}
                 }
                 await ws.send(json.dumps(list_msg))
-                response = await ws.recv()
+                response = await asyncio.wait_for(ws.recv(), timeout=6.0)
                 
                 # Parse response
                 response_data = json.loads(response)
