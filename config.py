@@ -14,11 +14,13 @@ class AgentConfig(BaseModel):
     """Configuration for CapOne Agents."""
     
     # LLM Configuration
-    model_name: str = "gemini-3.6-flash"
-    max_output_tokens: int = 1024
+    model_name: str = "gemini-3.5-flash-lite"
+    fallback_model_name: Optional[str] = "groq/openai/gpt-oss-120b"
+    max_output_tokens: int = 4096
     
     # API Configuration
     google_api_key: str = os.getenv("GOOGLE_API_KEY", "")
+    groq_api_key: str = os.getenv("GROQ_API_KEY", "")
     mcp_websocket_url: str = "wss://caponemcp-production.up.railway.app/mcp"
     
     # Tool Configuration
@@ -30,10 +32,16 @@ class AgentConfig(BaseModel):
     @classmethod
     def from_env(cls) -> "AgentConfig":
         """Create config from environment variables."""
+        fallback_raw = os.getenv("FALLBACK_MODEL_NAME", "groq/openai/gpt-oss-120b").strip()
+        model_raw = os.getenv("MODEL_NAME", "gemini-3.5-flash-lite").strip()
+        if model_raw in {"gemini-2.5-flash", "gemini-2.0-flash", "gemini-3.6-flash"}:
+            model_raw = "gemini-3.5-flash-lite"
         return cls(
             google_api_key=os.getenv("GOOGLE_API_KEY", ""),
-            model_name=os.getenv("MODEL_NAME", "gemini-3.6-flash"),
-            max_output_tokens=int(os.getenv("MAX_OUTPUT_TOKENS", "1024")),
+            groq_api_key=os.getenv("GROQ_API_KEY", ""),
+            model_name=model_raw,
+            fallback_model_name=fallback_raw or None,
+            max_output_tokens=int(os.getenv("MAX_OUTPUT_TOKENS", "4096")),
             debug_mode=os.getenv("DEBUG", "false").lower() == "true",
             mcp_websocket_url=os.getenv("MCP_WEBSOCKET_URL", "wss://caponemcp-production.up.railway.app/mcp")
         )

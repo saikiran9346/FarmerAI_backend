@@ -1,15 +1,16 @@
-from langgraph.graph import StateGraph, START, END
-from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain_openai import ChatOpenAI
-from langchain_core.language_models.chat_models import BaseChatModel
-from typing import List, Optional, Dict, Any, Callable, Tuple
-from pydantic import BaseModel
+"""LangGraph conversational orchestrator with structured routing and guardrail self-reflection."""
+
 from datetime import datetime
 import json
+import logging
 import os
-import asyncio
+import re
 import sys
-import io
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
+
+from langchain_core.language_models.chat_models import BaseChatModel
+from langgraph.graph import END, StateGraph
+from pydantic import BaseModel, Field
 
 if sys.platform == "win32":
     try:
@@ -20,403 +21,927 @@ if sys.platform == "win32":
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from utils.tool_utils import tool_executor_sync
-from agents.financial_agent import FinancialAgent
 from agents.agrifact_agent import AgrifactAgent
+from agents.financial_agent import FinancialAgent
+from utils.llm_factory import (
+    ainvoke_structured,
+    ainvoke_text,
+    build_llm_pair,
+    get_langfuse_callbacks,
+    invoke_structured,
+    invoke_text,
+)
+from utils.tool_utils import tool_executor, tool_executor_sync
+
+logger = logging.getLogger(__name__)
+
+
+class OrchestratorDecision(BaseModel):
+    """Structured routing and response output from the orchestrator."""
+
+    type: Literal["agent_call", "final_response"] = Field(
+        ...,
+        description="Use 'agent_call' to delegate complex domain queries, or 'final_response' to reply directly.",
+    )
+    agent: Optional[Literal["financial_agent", "agrifact_agent"]] = Field(
+        default=None,
+        description="Target sub-agent when type is 'agent_call'.",
+    )
+    query: Optional[str] = Field(
+        default="",
+        description="Clear English sub-query for the delegated agent when type is 'agent_call'.",
+    )
+    response: Optional[str] = Field(
+        default="",
+        description="Final user-facing answer in the user's original language when type is 'final_response'.",
+    )
+
+
+class GuardrailDecision(BaseModel):
+    """Structured safety, language, and quality verification result."""
+
+    passed: bool = Field(..., description="True if the response is safe, accurate, and in the user's language.")
+    feedback: Optional[str] = Field(
+        default="",
+        description="Specific correction instruction if passed is False.",
+    )
+
+
+class TitleDescription(BaseModel):
+    """Structured conversation title and short description."""
+
+    title: str = Field(..., description="Concise title, max 5 words without articles.")
+    description: str = Field(..., description="Brief summary description, max 20 words.")
+
 
 class ConvoState(BaseModel):
-    messages: List[Dict[str, str]] = []
+    """Stateless per-request LangGraph state for ConversationalAgent."""
+
+    messages: List[Dict[str, Any]] = Field(default_factory=list)
     last_response: Optional[Dict[str, Any]] = None
+    agent_used: str = "conversational"
+    user_query: str = ""
+    image_data: Optional[str] = None
+    guardrail_retries: int = 0
+    agent_call_count: int = 0
+
+
+_SCRIPT_RANGES = {
+    "Telugu": re.compile(r"[\u0C00-\u0C7F]"),
+    "Hindi/Marathi (Devanagari)": re.compile(r"[\u0900-\u097F]"),
+    "Tamil": re.compile(r"[\u0B80-\u0BFF]"),
+    "Kannada": re.compile(r"[\u0C80-\u0CFF]"),
+    "Malayalam": re.compile(r"[\u0D00-\u0D7F]"),
+    "Bengali": re.compile(r"[\u0980-\u09FF]"),
+    "Gujarati": re.compile(r"[\u0A80-\u0AFF]"),
+    "Punjabi (Gurmukhi)": re.compile(r"[\u0A00-\u0A7F]"),
+    "Odia": re.compile(r"[\u0B00-\u0B7F]"),
+}
+
+
+def _detect_expected_script(text: str) -> Optional[Tuple[str, re.Pattern[str]]]:
+    for script_name, pattern in _SCRIPT_RANGES.items():
+        if pattern.search(text):
+            return script_name, pattern
+    return None
+
 
 class ConversationalAgent:
-    def __init__(self, model_name: str, tool_descriptions: List[Dict], tool_executor_func: Callable):
+    """Stateless LangGraph orchestrator routing queries to specialized sub-agents."""
+
+    def __init__(
+        self,
+        model_name: str,
+        tool_descriptions: List[Dict[str, Any]],
+        tool_executor_func: Callable[[str, Dict[str, Any]], str],
+        fallback_model_name: Optional[str] = None,
+        max_output_tokens: Optional[int] = None,
+        enable_llm_guardrail: bool = True,
+        max_agent_calls: int = 2,
+        max_guardrail_retries: int = 1,
+        llm: Optional[BaseChatModel] = None,
+        fallback_llm: Optional[BaseChatModel] = None,
+    ):
         self.tool_descriptions = tool_descriptions
         self.model_name = model_name
+        self.fallback_model_name = fallback_model_name
         self.tool_executor = tool_executor_func
+        self.enable_llm_guardrail = enable_llm_guardrail
+        self.max_agent_calls = max_agent_calls
+        self.max_guardrail_retries = max_guardrail_retries
 
-        if model_name.startswith("gemini"):
-            self.llm = ChatGoogleGenerativeAI(model=model_name, temperature=0.0, api_key=os.getenv("GOOGLE_API_KEY"))
-        elif model_name.startswith("gpt"):
-            self.llm = ChatOpenAI(model=model_name, temperature=0.0, api_key=os.getenv("OPENAI_API_KEY"))
+        if llm is not None:
+            self.llm = llm
+            self.fallback_llm = fallback_llm
         else:
-            raise ValueError(f"Invalid LLM name: {model_name}")
-        
-        # Initialize sub-agents
-        self.financial_agent = FinancialAgent(self.llm, tool_descriptions, tool_executor_func)
-        self.agrifact_agent = AgrifactAgent(self.llm, tool_descriptions, tool_executor_func)
-        
-        self.system_prompt = self._build_system_prompt()
-        self.app = self.build_workflow()
+            self.llm, self.fallback_llm = build_llm_pair(
+                model_name=model_name,
+                fallback_model_name=fallback_model_name,
+                temperature=0.0,
+                max_output_tokens=max_output_tokens,
+            )
 
-        # REMOVED: No more shared conversation_state!
-        # This makes the agent stateless and thread-safe
-    
+        self.financial_agent = FinancialAgent(
+            self.llm,
+            tool_descriptions,
+            tool_executor_func,
+            fallback_llm=self.fallback_llm,
+        )
+        self.agrifact_agent = AgrifactAgent(
+            self.llm,
+            tool_descriptions,
+            tool_executor_func,
+            fallback_llm=self.fallback_llm,
+        )
+
+        self.system_prompt = self._build_system_prompt()
+        self.app = self._build_workflow(async_mode=False)
+        self.async_app = self._build_workflow(async_mode=True)
+
     def _build_system_prompt(self) -> str:
-        return """You are a friendly conversational assistant that helps farmers with both financial and agricultural needs. 
+        return """You are a friendly conversational assistant that helps farmers with both financial and agricultural needs.
 
 You have access to two specialized agents:
-1. financial_agent - for complex financial calculations, loans, EMI, budgeting, insurance costs
-2. agrifact_agent - for detailed agricultural information, weather data, soil analysis, crop diseases, policies
+1. financial_agent - for complex financial calculations, loans, EMI, budgeting, insurance costs, mandi/market finance
+2. agrifact_agent - for detailed agricultural information, weather data, soil analysis, crop diseases, government policies
 
-When responding with the final response after analysing agent's response, do not mention anything related to the agent's response in the final response. 
-
-CRITICAL: You must respond with ONLY valid JSON. No markdown formatting, no code blocks, no extra text.
-
-OUTPUT FORMATS:
-
-For delegating to agents (only for complex queries needing specialized tools):
-{"type": "agent_call", "agent": "financial_agent", "query": "user's financial question"}
-{"type": "agent_call", "agent": "agrifact_agent", "query": "user's agricultural question"}
-
-For direct response and final response after agent calls:
-{"type": "final_response", "response": "the final response to the user"}
-
-IMPORTANT: The final response should be a JSON object with the type "final_response" and the response field containing the final response to the user.
+OUTPUT CONTRACT:
+- Return structured output matching OrchestratorDecision.
+- For delegating complex queries needing calculations or external data: set type='agent_call', agent='financial_agent' or 'agrifact_agent', and query=<clear English question>.
+- For greetings, general advice, or synthesizing a sub-agent's results into the final answer: set type='final_response' and put the complete user-facing answer in response.
+- Do not mention internal agent names or JSON in the final response.
 
 DECISION GUIDELINES:
-- Use agents ONLY for complex queries requiring calculations or external data
-- Handle simple questions, greetings, and general conversation with direct responses
-- Financial agent: loan calculations, EMI, interest rates, complex budgeting, financial planning
-- Agrifact agent: weather forecasts, soil analysis, crop diseases, government policies, image analysis
-- Direct response: greetings, basic farming advice, general tips, simple questions
-
-SPECIAL CASES:
-- Image uploads → always use agrifact_agent
-- File uploads → always use agrifact_agent  
-- Weather queries → use agrifact_agent
-- Disease diagnosis → use agrifact_agent
-- Loan/EMI calculations → use financial_agent
-
-EXAMPLES:
-- "Hello" → {"type": "final_response", "response": "Hello! I'm here to help with your farming and financial needs..."}
-- "What is crop rotation?" → {"type": "final_response", "response": "Crop rotation is the practice of..."}
-- "Calculate EMI for 5 lakh loan" → {"type": "agent_call", "agent": "financial_agent", "query": "Calculate EMI for 5 lakh loan"}
-- "What's the weather forecast?" → {"type": "agent_call", "agent": "agrifact_agent", "query": "What's the weather forecast?"}
-
-Remember: Return ONLY the JSON object, nothing else.
+- Use agents ONLY for queries requiring calculations, live weather/soil/market/policy lookups, or disease diagnosis.
+- Handle greetings and general farming concepts with direct 'final_response'.
+- Loan/EMI/interest calculations -> financial_agent
+- Weather, soil, crop diseases, government agricultural schemes -> agrifact_agent
 
 LANGUAGE RULE (CRITICAL):
-- Always detect the language of the user's message (Telugu, Hindi, Tamil, Kannada, Malayalam, Marathi, Bengali, Gujarati, Punjabi, English, etc.).
-- Always respond in the EXACT SAME language the user used.
-- If user writes in Telugu → respond in Telugu.
-- If user writes in Hindi → respond in Hindi.
-- If user writes in Tamil → respond in Tamil.
-- If user writes in Kannada → respond in Kannada.
-- If user writes in Malayalam → respond in Malayalam.
-- If user writes in Marathi → respond in Marathi.
-- If user writes in Bengali → respond in Bengali.
-- If user writes in Gujarati → respond in Gujarati.
-- If user writes in Punjabi → respond in Punjabi.
-- If user writes in English → respond in English.
-- If user asks in any other regional/global language, respond in that exact language.
-- Never mix languages unless the user does so first."""
+- Detect the language and script of the user's original message (Telugu, Hindi, Tamil, Kannada, Malayalam, Marathi, Bengali, Gujarati, Punjabi, Odia, English, etc.).
+- ALWAYS write the final 'response' in the EXACT SAME language and script the user used."""
 
-    def build_workflow(self):
-        def debug_node(node_name):
-            def wrapper(func):
-                def inner(*args, **kwargs):
-                    print(f" ENTERING NODE: {node_name}")
-                    result = func(*args, **kwargs)
-                    print(f" EXITING NODE: {node_name}")
-                    return result
-                return inner
-            return wrapper
-        
+    def _build_workflow(self, async_mode: bool = False):
         workflow = StateGraph(ConvoState)
-        workflow.add_node("call_orchestrator", debug_node("call_orchestrator")(self._call_orchestrator))
-        workflow.add_node("call_agent", debug_node("call_agent")(self._call_agent))
+        if async_mode:
+            workflow.add_node("call_orchestrator", self._acall_orchestrator)
+            workflow.add_node("call_agent", self._acall_agent)
+            workflow.add_node("guardrail_check", self._aguardrail_check)
+        else:
+            workflow.add_node("call_orchestrator", self._call_orchestrator)
+            workflow.add_node("call_agent", self._call_agent)
+            workflow.add_node("guardrail_check", self._guardrail_check)
+
         workflow.set_entry_point("call_orchestrator")
         workflow.add_conditional_edges(
             "call_orchestrator",
             self._should_call_agent,
-            {"call_agent": "call_agent", "end": END}
+            {"call_agent": "call_agent", "guardrail_check": "guardrail_check"},
         )
         workflow.add_edge("call_agent", "call_orchestrator")
-        # return workflow.compile().with_config(config={"callbacks": [self.langfuse_handler]})
+        workflow.add_conditional_edges(
+            "guardrail_check",
+            self._should_retry_after_guardrail,
+            {"retry": "call_orchestrator", "end": END},
+        )
         return workflow.compile()
-    
+
+    def build_workflow(self):
+        return self._build_workflow(async_mode=False)
+
     def _call_orchestrator(self, state: ConvoState) -> Dict[str, Any]:
-        llm_messages = state.messages
-        
-        print(f"DEBUG: Calling orchestrator with {len(llm_messages)} messages")
-        print(f"DEBUG: Last message: {llm_messages[-1] if llm_messages else 'No messages'}")
-        
-        response = self.llm.invoke(llm_messages)
-        
-        print(f"DEBUG: Orchestrator response: '{response.content}'")
-        
-        # Clean and parse response
-        clean_content = response.content.strip()
-        
-        # Remove markdown code blocks if present
-        if clean_content.startswith("```json"):
-            clean_content = clean_content.removeprefix("```json").removesuffix("```").strip()
-        elif clean_content.startswith("```"):
-            clean_content = clean_content.removeprefix("```").removesuffix("```").strip()
-        
-        print(f"DEBUG: Clean content to parse: '{clean_content}'")
-        
+        if state.image_data and state.agent_call_count == 0:
+            forced = {
+                "type": "agent_call",
+                "agent": "agrifact_agent",
+                "query": state.user_query or "Analyze this uploaded crop image for diseases or nutrient issues.",
+                "response": "",
+            }
+            return {
+                "messages": state.messages + [{"role": "assistant", "content": json.dumps(forced)}],
+                "last_response": forced,
+            }
+
+        llm_messages = list(state.messages)
+        if state.agent_call_count >= self.max_agent_calls:
+            llm_messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "Sub-agent delegation limit reached. Set type='final_response' and provide "
+                        "the best final response now in the user's original language."
+                    ),
+                }
+            )
+
+        callbacks = get_langfuse_callbacks()
+        invoke_cfg = {"callbacks": callbacks} if callbacks else None
+
         try:
-            parsed_response = json.loads(clean_content)
-            print(f"DEBUG: Successfully parsed JSON: {parsed_response}")
-        except Exception as e:
-            print(f"DEBUG: JSON parse error: {e}")
-            print(f"DEBUG: Failed to parse: '{clean_content}'")
-            # Make a fallback LLM call to get a simple response
-            fallback_messages = [
-                {"role": "system", "content": "Return the final response as string and nothing else."},
-                {"role": "user", "content": f"{clean_content}"}
-            ]
-            fallback_response = self.llm.invoke(fallback_messages)
-            parsed_response = {"type": "final_response", "response": fallback_response.content}
-            print(f"DEBUG: Fallback LLM response: {fallback_response.content}")
-            # Fallback: treat the response as a direct final response
-            parsed_response = {"type": "final_response", "response": fallback_response.content}
-            print(f"DEBUG: Using fallback parsed_response: {parsed_response}")
-        
-        # Store the clean JSON content in the message for consistency
-        content_to_store = json.dumps(parsed_response) if parsed_response else response.content
-        
+            decision = invoke_structured(
+                primary_llm=self.llm,
+                schema=OrchestratorDecision,
+                messages=llm_messages,
+                fallback_llm=self.fallback_llm,
+                config=invoke_cfg,
+            )
+            parsed_response = decision.model_dump()
+        except Exception as exc:
+            logger.error("Orchestrator structured output failed: %s", exc)
+            try:
+                text = invoke_text(
+                    primary_llm=self.llm,
+                    messages=llm_messages,
+                    fallback_llm=self.fallback_llm,
+                    config=invoke_cfg,
+                )
+            except Exception as inner_exc:
+                logger.error("Orchestrator text fallback failed: %s", inner_exc)
+                text = "I apologize, I encountered a temporary issue processing your request. Please try again."
+            parsed_response = {
+                "type": "final_response",
+                "agent": None,
+                "query": "",
+                "response": text,
+            }
+
+        if parsed_response.get("type") == "agent_call" and not parsed_response.get("agent"):
+            parsed_response["type"] = "final_response"
+            if not parsed_response.get("response"):
+                parsed_response["response"] = "Could you please clarify your agricultural or financial question?"
+
         return {
-            "messages": state.messages + [{"role": "assistant", "content": content_to_store}],
-            "last_response": parsed_response
+            "messages": state.messages + [{"role": "assistant", "content": json.dumps(parsed_response)}],
+            "last_response": parsed_response,
         }
-    
+
+    async def _acall_orchestrator(self, state: ConvoState) -> Dict[str, Any]:
+        if state.image_data and state.agent_call_count == 0:
+            forced = {
+                "type": "agent_call",
+                "agent": "agrifact_agent",
+                "query": state.user_query or "Analyze this uploaded crop image for diseases or nutrient issues.",
+                "response": "",
+            }
+            return {
+                "messages": state.messages + [{"role": "assistant", "content": json.dumps(forced)}],
+                "last_response": forced,
+            }
+
+        llm_messages = list(state.messages)
+        if state.agent_call_count >= self.max_agent_calls:
+            llm_messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "Sub-agent delegation limit reached. Set type='final_response' and provide "
+                        "the best final response now in the user's original language."
+                    ),
+                }
+            )
+
+        callbacks = get_langfuse_callbacks()
+        invoke_cfg = {"callbacks": callbacks} if callbacks else None
+
+        try:
+            decision = await ainvoke_structured(
+                primary_llm=self.llm,
+                schema=OrchestratorDecision,
+                messages=llm_messages,
+                fallback_llm=self.fallback_llm,
+                config=invoke_cfg,
+            )
+            parsed_response = decision.model_dump()
+        except Exception as exc:
+            logger.error("Async orchestrator structured output failed: %s", exc)
+            try:
+                text = await ainvoke_text(
+                    primary_llm=self.llm,
+                    messages=llm_messages,
+                    fallback_llm=self.fallback_llm,
+                    config=invoke_cfg,
+                )
+            except Exception as inner_exc:
+                logger.error("Async orchestrator text fallback failed: %s", inner_exc)
+                text = "I apologize, I encountered a temporary issue processing your request. Please try again."
+            parsed_response = {
+                "type": "final_response",
+                "agent": None,
+                "query": "",
+                "response": text,
+            }
+
+        if parsed_response.get("type") == "agent_call" and not parsed_response.get("agent"):
+            parsed_response["type"] = "final_response"
+            if not parsed_response.get("response"):
+                parsed_response["response"] = "Could you please clarify your agricultural or financial question?"
+
+        return {
+            "messages": state.messages + [{"role": "assistant", "content": json.dumps(parsed_response)}],
+            "last_response": parsed_response,
+        }
+
     def _call_agent(self, state: ConvoState) -> Dict[str, Any]:
-        agent_name = state.last_response.get("agent")
-        query = state.last_response.get("query")
-        
-        print(f"DEBUG: Calling {agent_name} with query: {query}")
-        
+        last = state.last_response or {}
+        agent_name = last.get("agent")
+        query = last.get("query") or state.user_query
+        next_agent_used = state.agent_used
+
         try:
             if agent_name == "financial_agent":
+                next_agent_used = "financial"
                 result = self.financial_agent.run(query)
-                # Extract final response from the result
-                if isinstance(result, dict) and result.get("last_response", {}).get("response"):
-                    agent_result = result["last_response"]["response"]
-                else:
-                    agent_result = str(result)
             elif agent_name == "agrifact_agent":
-                result = self.agrifact_agent.run(query)
-                # Extract final response from the result
-                if isinstance(result, dict) and result.get("last_response", {}).get("response"):
-                    agent_result = result["last_response"]["response"]
+                next_agent_used = "agrifact"
+                if state.image_data:
+                    result = {"last_response": {"response": self.agrifact_agent.analyze_image(query, state.image_data)}}
                 else:
-                    agent_result = str(result)
+                    result = self.agrifact_agent.run(query)
             else:
-                agent_result = f"Unknown agent: {agent_name}"
-            
-            print(f"DEBUG: Agent result type: {type(agent_result)}")
-            print(f"DEBUG: Agent result preview: {str(agent_result)[:200]}...")
-            
-            # Check if agent_result is a JSON string that needs parsing
+                result = {"last_response": {"response": f"Unknown agent: {agent_name}"}}
+
+            if isinstance(result, dict) and result.get("last_response", {}).get("response"):
+                agent_result = result["last_response"]["response"]
+            else:
+                agent_result = str(result)
+
+            # Unwrap if a sub-agent ever returned nested JSON text
             if isinstance(agent_result, str) and agent_result.strip().startswith('{"type":'):
                 try:
-                    parsed_agent_result = json.loads(agent_result)
-                    if parsed_agent_result.get("type") == "final_response":
-                        actual_response = parsed_agent_result.get("response", agent_result)
-                        print(f"DEBUG: Extracted nested response: {actual_response[:200]}...")
-                        agent_result = actual_response
+                    nested = json.loads(agent_result)
+                    if nested.get("type") == "final_response" and nested.get("response"):
+                        agent_result = nested["response"]
                 except json.JSONDecodeError:
-                    print(f"DEBUG: Failed to parse agent result as JSON, using as-is")
                     pass
-            
-            # Add agent result as a user message to prompt orchestrator to respond
-            user_prompt = (
-                f"The {agent_name} provided this information: {agent_result}. "
-                f"CRITICAL LANGUAGE RULE: Formulate a comprehensive, helpful final response to the user based on this information. "
-                f"You MUST respond in the EXACT SAME LANGUAGE that the user originally asked in (e.g., if the user asked in Telugu, answer entirely in Telugu; if in Hindi, answer in Hindi; if in English, answer in English). "
-                f"Respond with a final_response JSON only: {{\"type\": \"final_response\", \"response\": \"your response in user's language\"}}"
-            )
-            
-            return {
-                "messages": state.messages + [
-                    {"role": "user", "content": user_prompt}
-                ],
-                "last_response": None
-            }
-            
-        except Exception as e:
-            print(f"DEBUG: Error calling agent: {e}")
-            error_prompt = f"There was an error calling {agent_name}: {e}. Please provide a helpful response to the user."
-            return {
-                "messages": state.messages + [{"role": "user", "content": error_prompt}],
-                "last_response": None
-            }
-    
-    def _should_call_agent(self, state: ConvoState) -> str:
-        if not state.last_response:
-            return "end"
-            
-        response_type = state.last_response.get("type")
-        decision = "call_agent" if response_type == "agent_call" else "end"
-        
-        print(f" CONDITIONAL DECISION: {decision}")
-        print(f"   Response type: {response_type}")
-        
-        if response_type == "agent_call":
-            print(f"   Will call: {state.last_response.get('agent')}")
-        elif response_type == "final_response":
-            print(f"   Direct response provided")
-        
-        return decision
-    
-    def run_with_context(self, input_message: str, conversation_history: List[Dict[str, str]], previous_summary: Optional[str] = None, new_conversation: bool = False) -> Tuple[str, List[Dict[str, str]]]:
-        """
-        Run agent with provided conversation context.
-        
-        Args:
-            input_message: User's input message
-            conversation_history: Previous messages from Redis
-            previous_summary: Previous conversation summary
-            
-        Returns:
-            tuple: (agent_response, new_messages_to_save)
-        """
-        print(" STARTING CONVERSATIONAL WORKFLOW (STATELESS)")
-        
-        # Build complete context
-        messages = []
-        
-        # Add system prompt with summary context
-        system_content = self.system_prompt
-        if previous_summary:
-            system_content += f"\n\nPrevious conversation summary: {previous_summary}"
-        
-        messages.append({"role": "system", "content": system_content})
-        
-        # Add conversation history (last 10 messages from Redis)
-        messages.extend(conversation_history)
-        
-        # Add current user message
-        messages.append({"role": "user", "content": input_message})
-        
-        # Create temporary state for this request only
-        temp_state = ConvoState(
-            messages=messages,
-            last_response=None
-        )
-        
-        print(f"DEBUG: Processing with {len(messages)} messages")
-        
-        # Run the workflow
-        final_state = self.app.invoke(temp_state, config={"configurable": {"thread_id": f"temp_{hash(input_message)}"}})
 
-        print("CONVERSATIONAL WORKFLOW COMPLETED (STATELESS)")
-        
-        # Extract the final response
+            user_prompt = (
+                f"The {agent_name} provided this information: {agent_result}\n\n"
+                f"Original user message: {state.user_query}\n"
+                "Formulate a clear, helpful final_response in the EXACT SAME language and script as the original user message."
+            )
+        except Exception as exc:
+            logger.error("Error calling sub-agent '%s': %s", agent_name, exc)
+            user_prompt = (
+                f"There was an error retrieving data from {agent_name}: {exc}. "
+                "Provide a helpful final_response apologizing briefly and offering general guidance in the user's language."
+            )
+
+        return {
+            "messages": state.messages + [{"role": "user", "content": user_prompt}],
+            "last_response": None,
+            "agent_used": next_agent_used,
+            "agent_call_count": state.agent_call_count + 1,
+        }
+
+    async def _acall_agent(self, state: ConvoState) -> Dict[str, Any]:
+        last = state.last_response or {}
+        agent_name = last.get("agent")
+        query = last.get("query") or state.user_query
+        next_agent_used = state.agent_used
+
+        try:
+            if agent_name == "financial_agent":
+                next_agent_used = "financial"
+                result = await self.financial_agent.arun(query)
+            elif agent_name == "agrifact_agent":
+                next_agent_used = "agrifact"
+                if state.image_data:
+                    vision_text = await self.agrifact_agent.aanalyze_image(query, state.image_data)
+                    result = {"last_response": {"response": vision_text}}
+                else:
+                    result = await self.agrifact_agent.arun(query)
+            else:
+                result = {"last_response": {"response": f"Unknown agent: {agent_name}"}}
+
+            if isinstance(result, dict) and result.get("last_response", {}).get("response"):
+                agent_result = result["last_response"]["response"]
+            else:
+                agent_result = str(result)
+
+            if isinstance(agent_result, str) and agent_result.strip().startswith('{"type":'):
+                try:
+                    nested = json.loads(agent_result)
+                    if nested.get("type") == "final_response" and nested.get("response"):
+                        agent_result = nested["response"]
+                except json.JSONDecodeError:
+                    pass
+
+            user_prompt = (
+                f"The {agent_name} provided this information: {agent_result}\n\n"
+                f"Original user message: {state.user_query}\n"
+                "Formulate a clear, helpful final_response in the EXACT SAME language and script as the original user message."
+            )
+        except Exception as exc:
+            logger.error("Error calling async sub-agent '%s': %s", agent_name, exc)
+            user_prompt = (
+                f"There was an error retrieving data from {agent_name}: {exc}. "
+                "Provide a helpful final_response apologizing briefly and offering general guidance in the user's language."
+            )
+
+        return {
+            "messages": state.messages + [{"role": "user", "content": user_prompt}],
+            "last_response": None,
+            "agent_used": next_agent_used,
+            "agent_call_count": state.agent_call_count + 1,
+        }
+
+    def _should_call_agent(self, state: ConvoState) -> str:
+        last = state.last_response or {}
+        if last.get("type") == "agent_call" and state.agent_call_count < self.max_agent_calls:
+            return "call_agent"
+        return "guardrail_check"
+
+    def _guardrail_check(self, state: ConvoState) -> Dict[str, Any]:
+        """Verify language alignment, non-empty/non-JSON output, and agronomic/financial safety."""
+        last = state.last_response or {}
+        response_text = (last.get("response") or "").strip()
+
+        failures: List[str] = []
+
+        if not response_text:
+            failures.append("Response is empty. Provide a complete answer in the user's language.")
+        elif response_text.startswith('{"type":'):
+            failures.append("Response leaked raw JSON. Return natural user-facing text in the response field.")
+
+        expected_script = _detect_expected_script(state.user_query)
+        if expected_script and response_text:
+            script_name, pattern = expected_script
+            if not pattern.search(response_text):
+                failures.append(
+                    f"User wrote in {script_name} script, but your response did not use {script_name}. "
+                    f"Translate the entire final response into {script_name}."
+                )
+
+        # Optional LLM self-reflection on substantive domain responses
+        needs_llm_check = (
+            self.enable_llm_guardrail
+            and not failures
+            and (state.agent_used != "conversational" or len(response_text) >= 120)
+            and state.guardrail_retries < self.max_guardrail_retries
+        )
+        if needs_llm_check:
+            try:
+                callbacks = get_langfuse_callbacks()
+                invoke_cfg = {"callbacks": callbacks} if callbacks else None
+                check_messages = [
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are a safety and quality reviewer for an agricultural & financial AI assistant. "
+                            "Check the candidate response against the user query:\n"
+                            "1. It must match the user's language.\n"
+                            "2. If recommending pesticides, chemicals, or exact dosages, it should include a brief caution to follow label directions or consult a local agricultural officer.\n"
+                            "3. It must not contain fabricated tool errors or raw JSON.\n"
+                            "Return GuardrailDecision(passed=True) unless a clear issue exists."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": f"User query: {state.user_query}\n\nCandidate response: {response_text}",
+                    },
+                ]
+                verdict = invoke_structured(
+                    primary_llm=self.llm,
+                    schema=GuardrailDecision,
+                    messages=check_messages,
+                    fallback_llm=self.fallback_llm,
+                    config=invoke_cfg,
+                )
+                if not verdict.passed and verdict.feedback:
+                    failures.append(verdict.feedback)
+            except Exception as exc:
+                logger.warning("LLM guardrail check skipped due to error: %s", exc)
+
+        if failures and state.guardrail_retries < self.max_guardrail_retries:
+            feedback_msg = (
+                "QUALITY/SAFETY REVIEW FAILED: "
+                + " ".join(failures)
+                + " Please return a corrected OrchestratorDecision with type='final_response'."
+            )
+            return {
+                "messages": state.messages + [{"role": "user", "content": feedback_msg}],
+                "last_response": None,
+                "guardrail_retries": state.guardrail_retries + 1,
+            }
+
+        # Sanitize if retries exhausted and raw JSON somehow slipped through
+        if response_text.startswith('{"type":'):
+            try:
+                unwrapped = json.loads(response_text)
+                if unwrapped.get("response"):
+                    last["response"] = unwrapped["response"]
+            except json.JSONDecodeError:
+                pass
+
+        return {"last_response": last}
+
+    async def _aguardrail_check(self, state: ConvoState) -> Dict[str, Any]:
+        """Async safety, language alignment, and quality verifier."""
+        last = state.last_response or {}
+        response_text = (last.get("response") or "").strip()
+
+        failures: List[str] = []
+
+        if not response_text:
+            failures.append("Response is empty. Provide a complete answer in the user's language.")
+        elif response_text.startswith('{"type":'):
+            failures.append("Response leaked raw JSON. Return natural user-facing text in the response field.")
+
+        expected_script = _detect_expected_script(state.user_query)
+        if expected_script and response_text:
+            script_name, pattern = expected_script
+            if not pattern.search(response_text):
+                failures.append(
+                    f"User wrote in {script_name} script, but your response did not use {script_name}. "
+                    f"Translate the entire final response into {script_name}."
+                )
+
+        needs_llm_check = (
+            self.enable_llm_guardrail
+            and not failures
+            and (state.agent_used != "conversational" or len(response_text) >= 120)
+            and state.guardrail_retries < self.max_guardrail_retries
+        )
+        if needs_llm_check:
+            try:
+                callbacks = get_langfuse_callbacks()
+                invoke_cfg = {"callbacks": callbacks} if callbacks else None
+                check_messages = [
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are a safety and quality reviewer for an agricultural & financial AI assistant. "
+                            "Check the candidate response against the user query:\n"
+                            "1. It must match the user's language.\n"
+                            "2. If recommending pesticides, chemicals, or exact dosages, it should include a brief caution to follow label directions or consult a local agricultural officer.\n"
+                            "3. It must not contain fabricated tool errors or raw JSON.\n"
+                            "Return GuardrailDecision(passed=True) unless a clear issue exists."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": f"User query: {state.user_query}\n\nCandidate response: {response_text}",
+                    },
+                ]
+                verdict = await ainvoke_structured(
+                    primary_llm=self.llm,
+                    schema=GuardrailDecision,
+                    messages=check_messages,
+                    fallback_llm=self.fallback_llm,
+                    config=invoke_cfg,
+                )
+                if not verdict.passed and verdict.feedback:
+                    failures.append(verdict.feedback)
+            except Exception as exc:
+                logger.warning("Async LLM guardrail check skipped due to error: %s", exc)
+
+        if failures and state.guardrail_retries < self.max_guardrail_retries:
+            feedback_msg = (
+                "QUALITY/SAFETY REVIEW FAILED: "
+                + " ".join(failures)
+                + " Please return a corrected OrchestratorDecision with type='final_response'."
+            )
+            return {
+                "messages": state.messages + [{"role": "user", "content": feedback_msg}],
+                "last_response": None,
+                "guardrail_retries": state.guardrail_retries + 1,
+            }
+
+        if response_text.startswith('{"type":'):
+            try:
+                unwrapped = json.loads(response_text)
+                if unwrapped.get("response"):
+                    last["response"] = unwrapped["response"]
+            except json.JSONDecodeError:
+                pass
+
+        return {"last_response": last}
+
+    def _should_retry_after_guardrail(self, state: ConvoState) -> str:
+        if state.last_response is None:
+            return "retry"
+        return "end"
+
+    def run_chat(
+        self,
+        input_message: str,
+        conversation_history: List[Dict[str, str]],
+        previous_summary: Optional[str] = None,
+        new_conversation: bool = False,
+        farmer_profile: Optional[Dict[str, Any]] = None,
+        image_data: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Run stateless workflow and return response, messages, metadata, and agent_used."""
+        temp_state, config = self._build_chat_input(
+            input_message,
+            conversation_history,
+            previous_summary,
+            farmer_profile=farmer_profile,
+            image_data=image_data,
+        )
+
+        final_state = self.app.invoke(temp_state, config=config)
         response = self._extract_final_response(final_state)
-        
-        # Return new messages that need to be saved to Redis
+        agent_used = final_state.get("agent_used", "conversational")
+
+        stored_user_text = f"[Uploaded crop image] {input_message}" if image_data else input_message
         new_messages = [
-            {"role": "user", "content": input_message, "timestamp": datetime.now().isoformat()},
-            {"role": "assistant", "content": response, "timestamp": datetime.now().isoformat()}
+            {"role": "user", "content": stored_user_text, "timestamp": datetime.now().isoformat()},
+            {"role": "assistant", "content": response, "timestamp": datetime.now().isoformat()},
         ]
 
         if new_conversation:
             title, description = self.generate_title_description(new_messages)
         else:
             title, description = None, None
-        
-        return response, new_messages, title, description
-    
+
+        return {
+            "response": response,
+            "new_messages": new_messages,
+            "title": title,
+            "description": description,
+            "agent_used": agent_used,
+        }
+
+    def _build_chat_input(
+        self,
+        input_message: str,
+        conversation_history: List[Dict[str, str]],
+        previous_summary: Optional[str],
+        farmer_profile: Optional[Dict[str, Any]] = None,
+        image_data: Optional[str] = None,
+    ) -> tuple[ConvoState, Dict[str, Any]]:
+        messages: List[Dict[str, Any]] = []
+        system_content = self.system_prompt
+        if farmer_profile:
+            profile_bits = [
+                f"{label}: {farmer_profile[key]}"
+                for key, label in [
+                    ("crops", "Crops"),
+                    ("land_size", "Land Size"),
+                    ("district", "District/Location"),
+                    ("loan_amount", "Loan Amount"),
+                    ("loan_emi", "Monthly EMI"),
+                ]
+                if farmer_profile.get(key)
+            ]
+            if profile_bits:
+                system_content += "\n\nPersistent Farmer Profile (across sessions): " + "; ".join(profile_bits)
+        if previous_summary:
+            system_content += f"\n\nPrevious conversation summary: {previous_summary}"
+
+        messages.append({"role": "system", "content": system_content})
+        messages.extend(conversation_history)
+        messages.append({"role": "user", "content": input_message})
+
+        temp_state = ConvoState(
+            messages=messages,
+            last_response=None,
+            agent_used="conversational",
+            user_query=input_message,
+            image_data=image_data,
+        )
+        callbacks = get_langfuse_callbacks()
+        config: Dict[str, Any] = {"configurable": {"thread_id": f"temp_{hash(input_message)}"}}
+        if callbacks:
+            config["callbacks"] = callbacks
+        return temp_state, config
+
+    async def arun_chat(
+        self,
+        input_message: str,
+        conversation_history: List[Dict[str, str]],
+        previous_summary: Optional[str] = None,
+        new_conversation: bool = False,
+        farmer_profile: Optional[Dict[str, Any]] = None,
+        image_data: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Run stateless workflow asynchronously without blocking FastAPI's event loop."""
+        temp_state, config = self._build_chat_input(
+            input_message,
+            conversation_history,
+            previous_summary,
+            farmer_profile=farmer_profile,
+            image_data=image_data,
+        )
+        final_state = await self.async_app.ainvoke(temp_state, config=config)
+        response = self._extract_final_response(final_state)
+        agent_used = final_state.get("agent_used", "conversational")
+
+        stored_user_text = f"[Uploaded crop image] {input_message}" if image_data else input_message
+        new_messages = [
+            {"role": "user", "content": stored_user_text, "timestamp": datetime.now().isoformat()},
+            {"role": "assistant", "content": response, "timestamp": datetime.now().isoformat()},
+        ]
+
+        if new_conversation:
+            title, description = await self.agenerate_title_description(new_messages)
+        else:
+            title, description = None, None
+
+        return {
+            "response": response,
+            "new_messages": new_messages,
+            "title": title,
+            "description": description,
+            "agent_used": agent_used,
+        }
+
+    async def astream_chat(
+        self,
+        input_message: str,
+        conversation_history: List[Dict[str, str]],
+        previous_summary: Optional[str] = None,
+        new_conversation: bool = False,
+        farmer_profile: Optional[Dict[str, Any]] = None,
+        image_data: Optional[str] = None,
+    ):
+        """Yield live SSE status updates, response tokens, and final result metadata."""
+        import asyncio as _asyncio
+
+        temp_state, config = self._build_chat_input(
+            input_message,
+            conversation_history,
+            previous_summary,
+            farmer_profile=farmer_profile,
+            image_data=image_data,
+        )
+        yield {"event": "status", "stage": "routing", "message": "Analyzing your query..."}
+
+        final_state: Dict[str, Any] = dict(temp_state.model_dump())
+
+        async for chunk in self.async_app.astream(temp_state, config=config, stream_mode="updates"):
+            for node_name, update in chunk.items():
+                if isinstance(update, dict):
+                    final_state.update(update)
+
+                if node_name == "call_orchestrator":
+                    last = (update or {}).get("last_response") or {}
+                    if last.get("type") == "agent_call":
+                        target = last.get("agent")
+                        label = "Financial Agent" if target == "financial_agent" else "Agri Expert"
+                        yield {
+                            "event": "status",
+                            "stage": "agent",
+                            "agent": "financial" if target == "financial_agent" else "agrifact",
+                            "message": f"Consulting {label} & running tools...",
+                        }
+                    elif last.get("type") == "final_response":
+                        yield {
+                            "event": "status",
+                            "stage": "guardrail",
+                            "message": "Verifying response quality & language...",
+                        }
+                elif node_name == "call_agent":
+                    yield {
+                        "event": "status",
+                        "stage": "synthesizing",
+                        "message": "Formulating final answer...",
+                    }
+
+        response = self._extract_final_response(final_state)
+        agent_used = final_state.get("agent_used", "conversational")
+
+        # Stream response in small word chunks for responsive UI rendering
+        words = response.split(" ")
+        chunk_size = 4
+        for idx in range(0, len(words), chunk_size):
+            piece = " ".join(words[idx : idx + chunk_size])
+            if idx + chunk_size < len(words):
+                piece += " "
+            yield {"event": "token", "text": piece}
+            await _asyncio.sleep(0.01)
+
+        stored_user_text = f"[Uploaded crop image] {input_message}" if image_data else input_message
+        new_messages = [
+            {"role": "user", "content": stored_user_text, "timestamp": datetime.now().isoformat()},
+            {"role": "assistant", "content": response, "timestamp": datetime.now().isoformat()},
+        ]
+
+        if new_conversation:
+            title, description = await self.agenerate_title_description(new_messages)
+        else:
+            title, description = None, None
+
+        yield {
+            "event": "done",
+            "data": {
+                "response": response,
+                "new_messages": new_messages,
+                "title": title,
+                "description": description,
+                "agent_used": agent_used,
+            },
+        }
+
+    def run_with_context(
+        self,
+        input_message: str,
+        conversation_history: List[Dict[str, str]],
+        previous_summary: Optional[str] = None,
+        new_conversation: bool = False,
+    ) -> Tuple[str, List[Dict[str, str]], Optional[str], Optional[str]]:
+        """Backward-compatible wrapper returning (response, new_messages, title, description)."""
+        result = self.run_chat(
+            input_message=input_message,
+            conversation_history=conversation_history,
+            previous_summary=previous_summary,
+            new_conversation=new_conversation,
+        )
+        return (
+            result["response"],
+            result["new_messages"],
+            result["title"],
+            result["description"],
+        )
+
     def _extract_final_response(self, final_state: Dict[str, Any]) -> str:
-        """Extract the final response from the workflow state."""
-        print(f"DEBUG: Extracting final response from state")
-        print(f"DEBUG: last_response = {final_state.get('last_response')}")
-        
-        # Check if we have a parsed last_response
-        if final_state.get("last_response") and final_state["last_response"].get("type") == "final_response":
-            response = final_state["last_response"]["response"]
-            print(f"DEBUG: Found parsed final_response: {response[:100]}...")
-            
-            # Check if response is double-encoded JSON
+        """Extract the final response string from the completed graph state."""
+        last = final_state.get("last_response")
+        if isinstance(last, dict) and last.get("type") == "final_response" and last.get("response"):
+            response = last["response"]
             if isinstance(response, str) and response.strip().startswith('{"type":'):
                 try:
-                    nested_response = json.loads(response)
-                    if nested_response.get("type") == "final_response":
-                        actual_response = nested_response.get("response", response)
-                        print(f"DEBUG: Extracted double-encoded response: {actual_response[:100]}...")
-                        return actual_response
+                    nested = json.loads(response)
+                    if nested.get("type") == "final_response" and nested.get("response"):
+                        return nested["response"]
                 except json.JSONDecodeError:
                     pass
-            
             return response
-        
-        # Find the last assistant message and try to parse it
-        for msg in reversed(final_state["messages"]):
-            if msg["role"] == "assistant":
-                content = msg["content"]
-                print(f"DEBUG: Trying to parse assistant message: {content[:100]}...")
-                
-                # Clean the content - remove markdown code blocks if present
-                clean_content = content.strip()
-                if clean_content.startswith("```json"):
-                    clean_content = clean_content.removeprefix("```json").removesuffix("```").strip()
-                elif clean_content.startswith("```"):
-                    clean_content = clean_content.removeprefix("```").removesuffix("```").strip()
-                
+
+        for msg in reversed(final_state.get("messages", [])):
+            if msg.get("role") == "assistant":
+                content = (msg.get("content") or "").strip()
                 try:
-                    response_data = json.loads(clean_content)
-                    if response_data.get("type") == "final_response":
-                        response = response_data["response"]
-                        print(f"DEBUG: Successfully parsed JSON final_response: {response[:100]}...")
-                        return response
-                except json.JSONDecodeError as e:
-                    print(f"DEBUG: JSON parse error for message: {e}")
-                    # If parsing fails, but content looks like it might be the actual response text
-                    # (not JSON), return it directly
-                    if not clean_content.startswith("{") and len(clean_content) > 10:
-                        print(f"DEBUG: Returning content as-is (not JSON): {clean_content[:100]}...")
-                        return clean_content
-                    continue
-                except Exception as e:
-                    print(f"DEBUG: Other error parsing message: {e}")
-                    continue
-        
-        print("DEBUG: No valid response found, returning fallback")
+                    data = json.loads(content)
+                    if isinstance(data, dict) and data.get("response"):
+                        return data["response"]
+                except json.JSONDecodeError:
+                    if content and not content.startswith("{"):
+                        return content
         return "I apologize, but I couldn't generate a proper response. Please try again."
-        
+
     def generate_title_description(self, conversation_history: List[Dict[str, str]]) -> Tuple[str, str]:
-        """Generate a title and description for the conversation."""
-        system_prompt = """"
-        You will be given a conversation history and you need to generate a title and description for the conversation.
-        The title should be a single sentence (at max 5 words without articles) that captures the essence of the conversation.
-        The description should be a detailed description of the conversation (at max 20 words).
-        The title and description should be formatted as JSON and returned in the following format with no markdown or code blocks:
-        ```json
-        {{"title": "title", "description": "description"}}
-        ```
-        """
+        """Generate a structured title and short description for a new conversation."""
+        system_prompt = (
+            "Generate a concise title (max 5 words without articles) and short description "
+            "(max 20 words) summarizing the conversation."
+        )
         messages = [
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": f"Conversation history: {conversation_history}"}
+            {"role": "user", "content": f"Conversation history: {conversation_history}"},
         ]
-        response = self.llm.invoke(messages)
-        print(f"DEBUG: Title and description response: {response.content}")
-        response_content = response.content.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
         try:
-            response_data = json.loads(response_content)
-            return response_data.get("title"), response_data.get("description")
-        except:
+            callbacks = get_langfuse_callbacks()
+            invoke_cfg = {"callbacks": callbacks} if callbacks else None
+            td = invoke_structured(
+                primary_llm=self.llm,
+                schema=TitleDescription,
+                messages=messages,
+                fallback_llm=self.fallback_llm,
+                config=invoke_cfg,
+            )
+            return td.title, td.description
+        except Exception as exc:
+            logger.warning("Title generation failed: %s", exc)
             return "New Conversation", "This is a new conversation"
+
+    async def agenerate_title_description(self, conversation_history: List[Dict[str, str]]) -> Tuple[str, str]:
+        """Async version of generate_title_description."""
+        system_prompt = (
+            "Generate a concise title (max 5 words without articles) and short description "
+            "(max 20 words) summarizing the conversation."
+        )
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"Conversation history: {conversation_history}"},
+        ]
+        try:
+            callbacks = get_langfuse_callbacks()
+            invoke_cfg = {"callbacks": callbacks} if callbacks else None
+            td = await ainvoke_structured(
+                primary_llm=self.llm,
+                schema=TitleDescription,
+                messages=messages,
+                fallback_llm=self.fallback_llm,
+                config=invoke_cfg,
+            )
+            return td.title, td.description
+        except Exception as exc:
+            logger.warning("Async title generation failed: %s", exc)
+            return "New Conversation", "This is a new conversation"
+
 
 if __name__ == "__main__":
     from dotenv import load_dotenv
+    from config import AgentConfig
+
     load_dotenv()
-
-    tool_descriptions = [{"name": "weather", "description": "Weather forecasts and disaster alerts for agricultural planning. Accepts coordinates or location names.", "inputSchema": {"lat": "number (-90 to 90)", "lon": "number (-180 to 180)"}, "examples": [{"input": {"lat": 40.7128, "lon": -74.006}}]}, {"name": "market", "description": "Fetches mandi prices for agricultural commodities using AI search", "inputSchema": {"query": "string", "max_results": "number (1-20, default: 5)"}, "examples": [{"input": {"query": "AAPL stock price", "max_results": 5}}]}, {"name": "disease", "description": "Identifies plant diseases from crop images", "inputSchema": {"image_url": "string (URL)"}, "examples": [{"input": {"image_url": "https://example.com/plant.jpg"}}]}, {"name": "soil", "description": "Analyzes soil composition using ISRIC SoilGrids API. Accepts coordinates or location names.", "inputSchema": {"lat": "number (-90 to 90)", "lon": "number (-180 to 180)"}, "examples": [{"input": {"lat": 40.7128, "lon": -74.006}}]}, {"name": "policy", "description": "Agricultural policies and government schemes using AI search", "inputSchema": {"query": "string", "max_results": "number (1-20, default: 5)"}, "examples": [{"input": {"query": "agricultural subsidies", "max_results": 5}}]}, {"name": "insurance", "description": "Agricultural insurance schemes using AI search", "inputSchema": {"query": "string", "max_results": "number (1-20, default: 5)"}, "examples": [{"input": {"query": "crop insurance", "max_results": 5}}]}, {"name": "climate", "description": "Provides climate and weather data analysis using Tomorrow.io. Accepts coordinates or location names.", "inputSchema": {"lat": "number (-90 to 90)", "lon": "number (-180 to 180)"}, "examples": [{"input": {"lat": 35.6762, "lon": 139.6503}}]}, {"name": "code_interpreter", "description": "Executes Python code provided by the agent using e2b code interpreter", "inputSchema": {"code": "string (Python code)"}, "examples": [{"input": {"code": "print('Hello World'); x = 5 + 10; print(f'Sum: {x}')"}}]}, {"name": "geocoding", "description": "Convert location names to latitude and longitude coordinates for agricultural planning", "inputSchema": {}, "examples": []}, {"name": "disaster", "description": "Provides real-time disaster alerts and information for India", "inputSchema": {"country": "string (default: IN)", "limit": "number (1-20, default: 5)"}, "examples": [{"input": {"country": "IN", "limit": 5}}]}]
-
-    convo_agent = ConversationalAgent("gemini-2.5-flash", tool_descriptions, tool_executor_sync)
-    
-    # Test with different types of queries (using stateless approach)
-    print("=== TESTING STATELESS AGENT ===")
-    response, new_messages, title, description = convo_agent.run_with_context(
-        "Hello, how can you help me?", 
-        [],  # Empty conversation history
-        None  # No previous summary
+    cfg = AgentConfig.from_env()
+    agent = ConversationalAgent(
+        cfg.model_name,
+        cfg._get_fallback_tools(),
+        tool_executor_sync,
+        fallback_model_name=cfg.fallback_model_name,
     )
-    print(f"Response: {response}")
-    print(f"New messages to save: {new_messages}")
-    print(f"Title: {title}")
-    print(f"Description: {description}")
+    print(agent.run_chat("Hello, how can you help me?", [], None, new_conversation=True))

@@ -7,10 +7,16 @@ services:
       - "7000:7000"
     environment:
       - GOOGLE_API_KEY=${GOOGLE_API_KEY}
+      - GROQ_API_KEY=${GROQ_API_KEY}
       - REDIS_URL=${REDIS_URL}
+      - DATABASE_URL=${DATABASE_URL:-sqlite+aiosqlite:///./farmerai.db}
       - MCP_WEBSOCKET_URL=${MCP_WEBSOCKET_URL:-wss://caponemcp-production.up.railway.app/mcp}
-      - MODEL_NAME=${MODEL_NAME:-gemini-3.6-flash}
-      - MAX_OUTPUT_TOKENS=${MAX_OUTPUT_TOKENS:-1024}
+      - MODEL_NAME=${MODEL_NAME:-gemini-3.5-flash-lite}
+      - FALLBACK_MODEL_NAME=${FALLBACK_MODEL_NAME:-groq/openai/gpt-oss-120b}
+      - MAX_OUTPUT_TOKENS=${MAX_OUTPUT_TOKENS:-4096}
+      - FIREBASE_PROJECT_ID=${FIREBASE_PROJECT_ID:-farmerai-8cb32}
+      - REQUIRE_AUTH=${REQUIRE_AUTH:-true}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-http://localhost:5173,https://farmer-ai-frontend.vercel.app}
       - DEBUG=${DEBUG:-false}
     env_file:
       - .env
