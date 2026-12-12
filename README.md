@@ -1,16 +1,16 @@
-﻿# FarmerAI Backend - Agentic AI Agricultural & Financial Assistant
+﻿# FarmerAI Backend — Production Multi-Agent Agricultural & Financial AI Platform
 
-![Version](https://img.shields.io/badge/version-1.0.0-blue)
+![Version](https://img.shields.io/badge/version-1.2.0-blue)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
-![FastAPI](https://img.shields.io/badge/FastAPI-0.116.1-green)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.116%2B-green)
 ![LangGraph](https://img.shields.io/badge/LangGraph-Multi--Agent-orange)
-![Google Gemini](https://img.shields.io/badge/Google%20Gemini-Flash%20LLM-purple)
-![Redis](https://img.shields.io/badge/Redis-Upstash%20%2F%20Local-red)
+![Gemini & Groq](https://img.shields.io/badge/LLM-Gemini%20%2B%20Groq%20Fallback-purple)
+![Two-Tier Memory](https://img.shields.io/badge/Memory-Redis%20%2B%20SQLite%2FPostgres-red)
 
 🌐 **Live Web Application:** [https://farmer-ai-frontend.vercel.app/](https://farmer-ai-frontend.vercel.app/)  
 🎨 **Frontend Repository:** [https://github.com/saikiran9346/FarmerAI_frontend](https://github.com/saikiran9346/FarmerAI_frontend)
 
-A scalable, state-of-the-art **Multi-Agent Agricultural and Financial AI Platform** built with **LangGraph, FastAPI, Google Gemini, and Redis**. The platform dynamically routes farmer inquiries across specialized domain agents, persists cross-session contextual memory, extracts structured farm profiles (crops, acreage, district, financial loans), and generates real-time personalized agronomic advisories.
+A production-hardened, **async Multi-Agent Agricultural and Financial AI Backend** built with **FastAPI, LangGraph, Google Gemini + Groq automatic fallback, Two-Tier Memory (Redis + SQLite/PostgreSQL), and Firebase JWT Security**. The platform dynamically routes multilingual farmer inquiries (text, voice, and crop leaf images) across specialized agents, maintains persistent cross-session farmer profiles, and runs an autonomous background weather alert worker.
 
 ---
 
@@ -18,50 +18,66 @@ A scalable, state-of-the-art **Multi-Agent Agricultural and Financial AI Platfor
 
 | Component | Repository / URL | Description |
 | :--- | :--- | :--- |
-| **⚙️ Backend System** | *This Repository* | LangGraph Multi-Agent Orchestrator, Redis Memory, FastAPI REST API |
-| **🎨 Frontend App** | [**FarmerAI_frontend**](https://github.com/saikiran9346/FarmerAI_frontend) | React + Vite UI with Live Farm Intelligence & Voice STT/TTS |
+| **⚙️ Backend System** | *This Repository* | Async LangGraph Multi-Agent API, SSE Streaming, Two-Tier Memory, Security & Alerts |
+| **🎨 Frontend App** | [**FarmerAI_frontend**](https://github.com/saikiran9346/FarmerAI_frontend) | React 19 + Vite UI with SSE Streaming, Crop Image Upload, Dashboard & 11-Lang Voice |
 | **🌐 Live Web App** | [**farmer-ai-frontend.vercel.app**](https://farmer-ai-frontend.vercel.app/) | Production deployment hosted on Vercel |
 
 ---
 
-## 🚀 Key Features
+## 🚀 Key Engineering Features
 
-- **🤖 Multi-Agent Orchestration (LangGraph)**:
-  - **Conversational Agent**: Core orchestrator routing queries based on dynamic intent classification.
-  - **Agricultural Expert Agent (`AgrifactAgent`)**: Weather forecasts, soil analysis, crop pest/disease diagnosis, and government schemes.
-  - **Financial Agent (`FinancialAgent`)**: KCC loan calculations, monthly EMI analysis, insurance evaluation, and budgeting via Python Code Interpreter.
-- **🌐 Multilingual Support**: Automatic detection and native responses in **Telugu, Hindi, Tamil, Kannada, Malayalam, Marathi, Bengali, Gujarati, Punjabi, Odia, and English**.
-- **💬 Stateful & Scalable Memory**: Redis-backed session management maintaining conversation history and auto-extracting user artefacts.
-- **🏷️ Structured Artefact Extraction**: Dedicated `SummaryService` & `ArtefactSummaryAgent` that parse unstructured conversations into structured farm profiles.
-- **⚡ Event-Driven Notification Agent**: Generates real-time, proactive advisories by correlating farmer artefacts with live weather and market data.
-- **🛠️ MCP External Tool Integration**: Real-time tools for weather, soil grids, commodity prices, disease detection, and code execution.
-- **🏥 Production-Grade Monitoring**: Comprehensive health checks, structured logging, and automated test suites.
-- **🐳 Containerized Deployment**: Ready for Docker, Render, Railway, and cloud setups.
+- **🤖 Multi-Agent Orchestration & Guardrails (LangGraph)**
+  - **Conversational Orchestrator (`ConversationalAgent`)**: Performs Pydantic-enforced structured intent classification (`with_structured_output()`), tracks `agent_used` (`financial`, `agrifact`, `conversational`), and passes every reply through a **Self-Reflection Guardrail Node** checking language/script alignment and agronomic safety.
+  - **Shared `BaseToolAgent` (`utils/base.py`)**: Reusable async/sync ReAct tool-calling `StateGraph` with a `max_steps` loop guardrail inherited by both domain specialists.
+  - **Agricultural Expert (`AgrifactAgent`)**: Handles weather forecasts, SoilGrids soil analysis, policies, disaster alerts, and **multimodal crop leaf image diagnosis** (`aanalyze_image`).
+  - **Financial Expert (`FinancialAgent`)**: Handles KCC loan math, monthly EMI calculations, schemes, and market queries via a sandboxed Python interpreter.
+- **⚡ Multi-Provider LLM Resilience (`utils/llm_factory.py`)**
+  - Supports **Google Gemini** (`gemini-3.5-flash-lite`), **Groq** (`groq/openai/gpt-oss-120b` using native `method="json_schema"`), and **OpenAI** with **automatic rate-limit / error fallback**.
+  - Conditional **Langfuse** observability (`CallbackHandler`) automatically activates when Langfuse keys are configured.
+- **🌊 Full Async Concurrency & SSE Streaming**
+  - Native `async` LangGraph (`ainvoke` / `astream`) and `redis.asyncio` prevent event-loop blocking.
+  - `POST /chat/stream` streams real-time **Server-Sent Events** (`status`, `token`, `done`) for responsive UX.
+- **🧠 Two-Tier Durable Memory Pipeline**
+  - **L1 Hot Cache (Redis)**: Bounded 10-message sliding window (`LIST` + `LTRIM`) with 24h TTL and `O(K)` per-user `SET` conversation indexing (`user:{uid}:conversations`, eliminating `KEYS` scans). Gracefully degrades to DB-only mode if Redis is unreachable.
+  - **L2 Durable Storage (SQLAlchemy 2.0 Async)**: Local **SQLite** (`aiosqlite`) out of the box and **PostgreSQL** (`asyncpg`) via `DATABASE_URL`—persisting conversations, rolling summaries, proactive alerts, and **cross-session farmer profiles** (`crops`, `land_size`, `district`, `loan_amount`, `loan_emi`).
+- **🌦️ Autonomous Background Weather Alert Worker & Live Tool Fallback**
+  - `WeatherAlertWorker` periodically polls **Open-Meteo** once per unique farmer district, applies a 6-hour cooldown per user/district, and stores tailored 2-sentence alerts via `NotificationService`.
+  - `utils/tool_utils.py` includes a live async **Open-Meteo weather & geocoding fallback** when the external MCP WebSocket server is unavailable.
+- **🔒 Production Security & Sandboxing**
+  - **Firebase JWT Verification (`utils/auth.py`)**: Validates `Authorization: Bearer <id_token>` headers and prevents cross-user IDOR (`401`/`403`).
+  - **Sandboxed `code_interpreter` (`utils/sandbox.py`)**: Two-layer AST allowlist (blocking `os`, `subprocess`, `open`, `eval`, `exec`, and dunder escapes) + isolated `python -I` subprocess with `env={}` and a 5s timeout.
+  - **Strict CORS**: Configured via `ALLOWED_ORIGINS`.
 
 ---
 
 ## 📁 Project Structure
 
-```
+```text
 FarmerAI/
-├── agents/                     # Specialized Agent implementations
-│   ├── convo_agent.py          # LangGraph conversational orchestrator
-│   ├── financial_agent.py      # Financial calculations & code interpreter
-│   ├── agrifact_agent.py       # Agricultural analysis, weather & soil
-│   ├── summary_service.py      # Conversation summarization & artefact extractor
-│   └── notification_service.py # Event-driven personalized alerts
-├── services/                   # Core business services
-│   ├── redis_conversation_manager.py  # Redis session storage & retrieval
-│   └── background_tasks.py     # Asynchronous background workers
-├── utils/                      # Utilities and tool execution
-│   ├── tool_utils.py           # External tool & MCP client integration
-│   └── base.py                 # Base agent abstractions
-├── main.py                     # FastAPI application entry point
-├── config.py                   # Pydantic configuration & settings
-├── requirements.txt            # Python dependencies
-├── Dockerfile                  # Container definition
-├── docker-compose.yml          # Docker orchestration
-└── README.md                   # Backend documentation
+├── agents/
+│   ├── convo_agent.py                  # LangGraph orchestrator, guardrail node & SSE streaming
+│   ├── financial_agent.py              # Financial & EMI specialist (BaseToolAgent subclass)
+│   ├── agrifact_agent.py               # Agronomy, weather & multimodal vision specialist
+│   ├── summary_service.py              # Rolling summary & structured ArtefactList extractor
+│   └── notification_service.py         # Concise personalized agronomic alert generator
+├── services/
+│   ├── database.py                     # Async SQLAlchemy ORM (SQLite / PostgreSQL)
+│   ├── redis_conversation_manager.py   # Sync & Async Redis managers with SET indexing
+│   ├── memory_coordinator.py           # Two-tier L1 Redis + L2 DB write-through coordinator
+│   ├── alert_worker.py                 # Periodic background Open-Meteo weather alert worker
+│   └── background_tasks.py             # Async summary & profile extraction tasks
+├── utils/
+│   ├── base.py                         # Shared BaseToolAgent StateGraph & SubAgentDecision
+│   ├── llm_factory.py                  # Gemini/Groq/OpenAI factory, 429 fallback & Langfuse
+│   ├── auth.py                         # Firebase Bearer JWT verification & anti-IDOR guards
+│   ├── sandbox.py                      # AST validator & isolated subprocess Python sandbox
+│   └── tool_utils.py                   # Sandboxed math, MCP WebSocket & Open-Meteo fallback
+├── tests/                              # Automated pytest suite (Phases A–E, 21 tests)
+├── main.py                             # FastAPI entrypoint, lifespan & REST/SSE routes
+├── config.py                           # Pydantic env config & MCP tool discovery
+├── requirements.txt                    # Python dependencies
+├── dockerfile / docker-compose.yml     # Containerization
+└── README.md
 ```
 
 ---
@@ -69,65 +85,60 @@ FarmerAI/
 ## 🛠️ Installation & Local Setup
 
 ### Prerequisites
-
 - **Python 3.10+**
-- **Redis Server** (Local instance or Upstash cloud Redis)
-- **Google Gemini API Key**
+- **Google Gemini API Key** and/or **Groq API Key**
+- *(Optional)* **Redis** (local or Upstash) and **PostgreSQL** (defaults to local `farmerai.db` SQLite if omitted)
 
-### 1. Clone the Repository
-
+### 1. Clone & Set Up Virtual Environment
 ```bash
 git clone https://github.com/saikiran9346/FarmerAI_backend.git
 cd FarmerAI_backend
-```
 
-### 2. Set Up Virtual Environment & Dependencies
-
-```bash
 python -m venv venv
-# On Windows:
+# Windows:
 .\venv\Scripts\activate
-# On Linux/macOS:
+# Linux/macOS:
 source venv/bin/activate
 
 pip install -r requirements.txt
 ```
 
-### 3. Environment Configuration
-
-Create a `.env` file in the project root:
+### 2. Configure `.env`
+Copy `.env.example` to `.env` and fill in your values:
 
 ```env
-# Gemini LLM Configuration
-GOOGLE_API_KEY=your_google_api_key_here
-MODEL_NAME=gemini-2.5-flash
-MAX_OUTPUT_TOKENS=1024
+GOOGLE_API_KEY=your_google_api_key
+GROQ_API_KEY=your_groq_api_key
+MODEL_NAME=gemini-3.5-flash-lite
+FALLBACK_MODEL_NAME=groq/openai/gpt-oss-120b
+MAX_OUTPUT_TOKENS=4096
 
-# Redis Configuration (Local or Upstash Cloud)
-REDIS_URL=rediss://default:your_password@your-endpoint.upstash.io:6379
+# Storage (Redis L1 cache optional; SQLite local or PostgreSQL URL for production)
+REDIS_URL=rediss://default:password@your-upstash-host:6379
+DATABASE_URL=sqlite+aiosqlite:///./farmerai.db
 
 # MCP Tool Server
 MCP_WEBSOCKET_URL=wss://caponemcp-production.up.railway.app/mcp
 
-# Server Configuration
-DEBUG=false
+# Security & Auth
+FIREBASE_PROJECT_ID=farmerai-8cb32
+REQUIRE_AUTH=true
+ALLOWED_ORIGINS=http://localhost:5173,https://farmer-ai-frontend.vercel.app
+
+# Background Alerts & Server
+ENABLE_ALERT_WORKER=true
+ALERT_POLL_INTERVAL_SECONDS=1800
 PORT=7000
+DEBUG=false
 ```
 
-### 4. Running the Backend
-
-#### Development Mode:
+### 3. Run the Backend
 ```bash
 python main.py
 # Server runs at http://localhost:7000
 ```
 
-#### Production Mode with Uvicorn:
-```bash
-uvicorn main:app --host 0.0.0.0 --port 7000 --workers 4
-```
-
-#### Docker:
+Or with Docker:
 ```bash
 docker build -t farmerai-backend .
 docker run -p 7000:7000 --env-file .env farmerai-backend
@@ -137,72 +148,31 @@ docker run -p 7000:7000 --env-file .env farmerai-backend
 
 ## 📡 API Endpoints
 
-### 1. Health Check
-```http
-GET /health
-```
-
-### 2. Multi-Agent Chat
-```http
-POST /chat
-Content-Type: application/json
-
-{
-  "query": "I have 5 acres of cotton in Warangal. What fertilizer should I use and what is the EMI for 2 lakh loan?",
-  "user_id": "farmer_101",
-  "conversation_id": "conv_1740000000"
-}
-```
-
-### 3. Conversation & Session Management
-```http
-# Fetch list of conversations for a user
-GET /conversations/{user_id}
-
-# Fetch complete message history for a conversation
-GET /conversations/{user_id}/{conversation_id}
-
-# Delete a specific conversation session
-DELETE /conversations/{user_id}/{conversation_id}
-```
-
-### 4. Artefact Extraction & Summarization
-```http
-# Generate session summary
-POST /conversation/summary
-
-# Extract structured farm profile entities (crops, land, district, loans)
-POST /conversation/artefacts
-```
-
-### 5. Personalized Smart Advisories
-```http
-POST /notification
-Content-Type: application/json
-
-{
-  "user_id": "farmer_101",
-  "conversation_id": "conv_1740000000",
-  "artefacts": [...],
-  "event_article": "Weather alert: heavy unseasonal rainfall expected in Telangana"
-}
-```
+| Method & Endpoint | Auth | Purpose |
+| :--- | :--- | :--- |
+| `GET /health` | Public | Service health & loaded tool count |
+| `POST /chat` | Bearer JWT | Async multi-agent chat (text or `image_data`) |
+| `POST /chat/stream` | Bearer JWT | SSE stream emitting `status`, `token`, and `done` events |
+| `GET /profile/{user_id}` | Bearer JWT | Fetch persistent cross-session farmer profile |
+| `GET /alerts/{user_id}` | Bearer JWT | Fetch proactive weather alerts for the user |
+| `POST /alerts/{user_id}/refresh` | Bearer JWT | Trigger live Open-Meteo check & generate advisory |
+| `POST /alerts/{user_id}/{alert_id}/read` | Bearer JWT | Mark an alert as read |
+| `GET /conversations/{user_id}` | Bearer JWT | List user's conversations |
+| `GET /conversations/{user_id}/{conversation_id}` | Bearer JWT | Fetch conversation history & summary |
+| `DELETE /conversations/{user_id}/{conversation_id}` | Bearer JWT | Delete a conversation from Redis & DB |
+| `POST /conversation/summary` | Bearer JWT | Generate/update rolling conversation summary |
+| `POST /conversation/artefacts` | Bearer JWT | Extract structured farm profile artefacts |
+| `POST /notification` | Bearer JWT | Generate a 2-sentence alert from artefacts + event text |
+| `GET /tools` \| `POST /tools/test` | Public / JWT | List available tools / test a specific tool |
 
 ---
 
 ## 🧪 Testing Suite
 
-Run the built-in test scripts:
+Run the complete automated `pytest` suite (21 tests covering structured outputs, routing, guardrails, 429 fallback, async Redis `SET` indexing, SSE streaming, two-tier recovery, background weather worker, AST/subprocess sandboxing, Firebase JWT & anti-IDOR, and multimodal image handling):
 
 ```bash
-# Test Redis connection
-python test_redis_unit.py
-
-# Test Multi-Agent API integration
-python test_api.py
-
-# Run all test suites
-python run_tests.py
+pytest tests -v
 ```
 
 ---
@@ -211,22 +181,24 @@ python run_tests.py
 
 ```mermaid
 flowchart TD
-    User([Farmer / Client]) -->|Query + Multilingual Audio/Text| API[FastAPI /chat]
-    API --> Memory[Redis Session Manager]
-    API --> Orchestrator[ConvoAgent - LangGraph]
-    
-    Orchestrator -->|Intent: Financial / Loan| FinAgent[Financial Agent + Python Code Interpreter]
-    Orchestrator -->|Intent: Farming / Pest / Disease| AgriAgent[Agrifact Agent + MCP Tools]
-    Orchestrator -->|Intent: Direct / Greeting| DirectResp[Direct Multi-lingual LLM Response]
-    
-    FinAgent --> Synthesis[Response Synthesizer]
-    AgriAgent --> Synthesis
-    DirectResp --> Synthesis
-    
-    Synthesis --> Memory
-    Synthesis --> ArtefactAgent[Artefact & Summary Agent]
-    ArtefactAgent -->|Extracted Farm Profile| Upstash[(Upstash Redis DB)]
-    Synthesis --> User
+    User([Farmer Client]) -->|Firebase JWT + Text/Voice/Image| API["FastAPI (/chat or /chat/stream)"]
+    API -->|Auth & Anti-IDOR| Auth[Firebase JWT Verifier]
+    API -->|L1 Hot Cache| Redis[(Redis LIST & SET)]
+    API -->|L2 Durable Store| DB[(SQLite / PostgreSQL)]
+    API --> Orchestrator[ConversationalAgent - LangGraph]
+
+    Orchestrator -->|Loan / EMI / Market| FinAgent[FinancialAgent + Sandboxed Python]
+    Orchestrator -->|Weather / Soil / Disease Image| AgriAgent[AgrifactAgent + MCP / Open-Meteo / Vision]
+    Orchestrator -->|Greeting / General| Direct[Direct Multilingual Reply]
+
+    FinAgent --> Guardrail[Guardrail Self-Reflection Node]
+    AgriAgent --> Guardrail
+    Direct --> Guardrail
+
+    Guardrail -->|SSE Stream / JSON| User
+    API -.->|Async Background| Extractor[Profile & Summary Extractor]
+    Extractor --> DB
+    Worker[WeatherAlertWorker] -->|Live Open-Meteo| DB
 ```
 
 ---
