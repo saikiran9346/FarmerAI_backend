@@ -85,19 +85,6 @@ class HybridMemoryManager:
         return await self.db_store.get_farmer_profile(user_id)
 
     async def upsert_farmer_profile(
-        self,
-        user_id: str,
-        artefacts: List[Dict[str, Any]],
-        email: Optional[str] = None,
+        self, user_id: str, artefacts: List[Dict[str, Any]]
     ) -> Dict[str, Any]:
-        return await self.db_store.upsert_farmer_profile(user_id, artefacts, email=email)
-
-    async def set_email_alert_preferences(
-        self,
-        user_id: str,
-        email: Optional[str] = None,
-        enabled: Optional[bool] = None,
-    ) -> Dict[str, Any]:
-        return await self.db_store.set_email_alert_preferences(
-            user_id, email=email, enabled=enabled
-        )
+        return await self.db_store.upsert_farmer_profile(user_id, artefacts)

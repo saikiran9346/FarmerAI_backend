@@ -17,7 +17,6 @@ from sqlalchemy import (
     delete,
     desc,
     select,
-    text,
 )
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -68,8 +67,6 @@ class FarmerProfileRecord(Base):
     __tablename__ = "farmer_profiles"
 
     user_id: Mapped[str] = mapped_column(String(128), primary_key=True)
-    email: Mapped[Optional[str]] = mapped_column(String(256), nullable=True)
-    email_alerts_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     crops: Mapped[Optional[str]] = mapped_column(String(256), nullable=True)
     land_size: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     district: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
@@ -140,23 +137,7 @@ class DurableMemoryStore:
     async def init_db(self) -> None:
         async with self.engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
-            await self._ensure_profile_email_columns(conn)
         logger.info("Durable database initialized (%s)", self.database_url.split("://")[0])
-
-    async def _ensure_profile_email_columns(self, conn) -> None:
-        """Safely migrate existing SQLite/Postgres farmer_profiles tables with email columns."""
-        if self.database_url.startswith("sqlite"):
-            res = await conn.execute(text("PRAGMA table_info(farmer_profiles)"))
-            cols = {row[1] for row in res.fetchall()}
-            if "email" not in cols:
-                await conn.execute(text("ALTER TABLE farmer_profiles ADD COLUMN email VARCHAR(256)"))
-            if "email_alerts_enabled" not in cols:
-                await conn.execute(text("ALTER TABLE farmer_profiles ADD COLUMN email_alerts_enabled BOOLEAN DEFAULT 1"))
-        else:
-            await conn.execute(text("ALTER TABLE farmer_profiles ADD COLUMN IF NOT EXISTS email VARCHAR(256)"))
-            await conn.execute(
-                text("ALTER TABLE farmer_profiles ADD COLUMN IF NOT EXISTS email_alerts_enabled BOOLEAN DEFAULT TRUE")
-            )
 
     async def close(self) -> None:
         await self.engine.dispose()
@@ -287,10 +268,7 @@ class DurableMemoryStore:
             return (msg_del.rowcount or 0) > 0 or (conv_del.rowcount or 0) > 0
 
     async def upsert_farmer_profile(
-        self,
-        user_id: str,
-        artefacts: List[Dict[str, Any]],
-        email: Optional[str] = None,
+        self, user_id: str, artefacts: List[Dict[str, Any]]
     ) -> Dict[str, Any]:
         mapped = _map_artefacts_to_profile_fields(artefacts)
         async with self.session_factory() as session:
@@ -298,8 +276,6 @@ class DurableMemoryStore:
             if profile is None:
                 profile = FarmerProfileRecord(
                     user_id=user_id,
-                    email=email,
-                    email_alerts_enabled=True,
                     crops=mapped["crops"],
                     land_size=mapped["land_size"],
                     district=mapped["district"],
@@ -310,8 +286,6 @@ class DurableMemoryStore:
                 )
                 session.add(profile)
             else:
-                if email and not profile.email:
-                    profile.email = email
                 if mapped["crops"]:
                     profile.crops = mapped["crops"]
                 if mapped["land_size"]:
@@ -339,33 +313,6 @@ class DurableMemoryStore:
                 profile.artefacts_json = json.dumps(list(by_name.values()), ensure_ascii=False)
                 profile.updated_at = _utcnow()
 
-            await session.commit()
-            await session.refresh(profile)
-            return self._profile_to_dict(profile)
-
-    async def set_email_alert_preferences(
-        self,
-        user_id: str,
-        email: Optional[str] = None,
-        enabled: Optional[bool] = None,
-    ) -> Dict[str, Any]:
-        async with self.session_factory() as session:
-            profile = await session.get(FarmerProfileRecord, user_id)
-            if profile is None:
-                profile = FarmerProfileRecord(
-                    user_id=user_id,
-                    email=email,
-                    email_alerts_enabled=True if enabled is None else enabled,
-                    artefacts_json="[]",
-                    updated_at=_utcnow(),
-                )
-                session.add(profile)
-            else:
-                if email is not None:
-                    profile.email = email.strip() or None
-                if enabled is not None:
-                    profile.email_alerts_enabled = enabled
-                profile.updated_at = _utcnow()
             await session.commit()
             await session.refresh(profile)
             return self._profile_to_dict(profile)
@@ -447,8 +394,6 @@ class DurableMemoryStore:
             artefacts = []
         return {
             "user_id": profile.user_id,
-            "email": profile.email,
-            "email_alerts_enabled": True if profile.email_alerts_enabled is None else bool(profile.email_alerts_enabled),
             "crops": profile.crops,
             "land_size": profile.land_size,
             "district": profile.district,

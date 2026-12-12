@@ -1,4 +1,4 @@
-# FarmerAI Backend — Production Multi-Agent Agricultural & Financial AI Platform
+﻿# FarmerAI Backend — Production Multi-Agent Agricultural & Financial AI Platform
 
 ![Version](https://img.shields.io/badge/version-1.2.0-blue)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
